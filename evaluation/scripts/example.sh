@@ -1,5 +1,5 @@
 python example.py \
-    --model_path Qwen/Qwen3-8B \
+    --model_path /home/zhangyan/models/Qwen3-8B \
     --max_length 131072 \
     --num_bits 4 \
     --quant_mode k-channel \

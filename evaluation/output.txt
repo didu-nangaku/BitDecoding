@@ -1,0 +1,32 @@
+use_cache and past_key_values is None
+GPU Memory Allocated: 11471.42 MB
+Peak GPU Memory: 11471.42 MB
+use_cache and past_key_values is None
+use_cache and past_key_values is None
+use_cache and past_key_values is None
+use_cache and past_key_values is None
+use_cache and past_key_values is None
+use_cache and past_key_values is None
+use_cache and past_key_values is None
+use_cache and past_key_values is None
+use_cache and past_key_values is None
+
+===== BENCHMARK RESULTS =====
+Model: /home/zhangyan/models/Qwen3-8B
+Batch Size: 1
+Context Length: 32768
+Decode Length: 128
+Quantization: 4-bit k-channel
+
+--- Latency ---
+Avg Prefill Latency: 4.3544 s
+Avg Decode Latency (total): 4.9454 s
+Avg Decode Latency (per token): 0.0386 s
+
+--- Throughput ---
+Prefill Throughput: 7525.21 tokens/s
+Decode Throughput: 25.88 tokens/s
+
+--- CSV Format ---
+batch_size,context_len,decode_len,prefill_latency,decode_latency,prefill_throughput,decode_throughput
+1,32768,128,4.3544,4.9454,7525.21,25.88

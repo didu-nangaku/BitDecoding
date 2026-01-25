@@ -25,7 +25,7 @@ import torch
 from torch import nn
 import math
 from transformers.activations import ACT2FN
-# from transformers.cache_utils import Cache, SlidingWindowCache, StaticCache
+from transformers.cache_utils import Cache, SlidingWindowCache, StaticCache
 from transformers.generation import GenerationMixin
 from transformers.integrations import use_kernel_forward_from_hub
 from transformers.modeling_attn_mask_utils import AttentionMaskConverter

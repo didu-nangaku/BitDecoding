@@ -5,7 +5,8 @@ import numpy as np
 import torch
 from tqdm.auto import tqdm
 from llama import LlamaForCausalLM
-from transformers import LlamaConfig, AutoTokenizer
+from qwen3 import Qwen3ForCausalLM
+from transformers import LlamaConfig, Qwen3Config, AutoTokenizer
 
 @dataclasses.dataclass
 class ModelConfig:
@@ -19,14 +20,14 @@ def load_model(args):
     dtype = getattr(torch, args.dtype)
     torch.set_default_dtype(dtype)
 
-    config = LlamaConfig.from_pretrained(args.model_path)
+    config = Qwen3Config.from_pretrained(args.model_path)
     config.attn_backend = args.attn_backend
     config.num_bits = args.num_bits
     config.quant_mode = args.quant_mode
     config.group_size = args.group_size
     config.residual_block_size = 128 if args.num_bits == 4 else 256
 
-    model = LlamaForCausalLM.from_pretrained(
+    model = Qwen3ForCausalLM.from_pretrained(
         args.model_path,
         config=config,
         device_map="auto",
@@ -44,7 +45,7 @@ def benchmark_throughput():
     parser.add_argument("--iteration", type=int, default=10)
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--dtype", type=str, default="float16")
-    parser.add_argument("--attn_backend", type=str, default="flash_attention_2")
+    parser.add_argument("--attn_backend", type=str, default="bit_decoding")
     parser.add_argument("--num_bits", type=int, default=4)
     parser.add_argument("--quant_mode", type=str, default="k-channel")
     parser.add_argument("--group_size", type=int, default=128)
