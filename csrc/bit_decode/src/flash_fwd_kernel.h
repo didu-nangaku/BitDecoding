@@ -915,7 +915,8 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     clear(tKsK_pack); 
     clear(tKsK_params);
 
-    const bool is_short_block   = num_bits == 4 && (binfo.actual_seqlen_k - n_block * kBlockN) % kBlockN < residual_block_size;
+    // const bool is_short_block   = num_bits == 4 && (binfo.actual_seqlen_k - n_block * kBlockN) % kBlockN < residual_block_size;
+    const bool is_short_block = (binfo.actual_seqlen_k - n_block * kBlockN) % kBlockN < residual_block_size;
     const int k_params_div = is_short_block && Kernel_traits::quant_mode == 1 ? group_size : 1;
 
     flash::copy<Is_even_MN, Is_even_K>(
@@ -1476,7 +1477,8 @@ inline __device__ void compute_qpack_1rowblock(const Params &params, const int b
 
     quant::qpack_Kchannel_Vtensor<num_bits>(tSrV, tSrV_pack, tScales_v_c, tZeros_v_c, sReduce_tmp, num_params);
 
-    const int num_params_2 = num_bits == 2 ? num_params / 2 : num_params;
+    // const int num_params_2 = num_bits == 2 ? num_params / 2 : num_params;
+    const int num_params_2 = num_params;
     CUTE_UNROLL
     for (int i = 0; i < size<1>(tScales_v_h2); ++i) {
         CUTE_UNROLL
@@ -1506,13 +1508,14 @@ inline __device__ void compute_qpack_1rowblock(const Params &params, const int b
     // copy from register to shared memory
     cute::copy(smem_tiled_copy_kv_pack, tSrK_pack_r2s_view, tSsK_pack_r2s);
     __syncthreads();
-    if (kHeadDim == 128 && num_bits == 2) {
-        if (tidx < 64) {
-            cute::copy(smem_tiled_copy_kv_pack, tSrV_pack_r2s_view, tSsV_pack_r2s);
-        }
-    } else {
-        cute::copy(smem_tiled_copy_kv_pack, tSrV_pack_r2s_view, tSsV_pack_r2s);
-    }
+    // if (kHeadDim == 128 && num_bits == 2) {
+    //     if (tidx < 64) {
+    //         cute::copy(smem_tiled_copy_kv_pack, tSrV_pack_r2s_view, tSsV_pack_r2s);
+    //     }
+    // } else {
+    //     cute::copy(smem_tiled_copy_kv_pack, tSrV_pack_r2s_view, tSsV_pack_r2s);
+    // }
+    cute::copy(smem_tiled_copy_kv_pack, tSrV_pack_r2s_view, tSsV_pack_r2s);
 
     // copy from shared to global
     __syncthreads();

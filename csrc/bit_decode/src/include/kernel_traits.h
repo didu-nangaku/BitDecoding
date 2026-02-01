@@ -72,7 +72,7 @@ struct Flash_fwd_kernel_traits : public Base {
     static constexpr int num_bits   = num_bits_;
     static constexpr int pack_num   = 16 / num_bits;
 
-    static constexpr int residual_block_size = num_bits == 4 ? 128 : 256;
+    static constexpr int residual_block_size = num_bits == 4 ? 128 : 64;
 
     // The number of threads.
     static constexpr int kNWarps    = kNWarps_;
@@ -80,7 +80,7 @@ struct Flash_fwd_kernel_traits : public Base {
 
     static constexpr int kBlockM            = kBlockM_;
     static constexpr int kBlockN            = kBlockN_;
-    static constexpr int kBlockN_pack       = num_bits   == 4 ? 128 : 256;
+    static constexpr int kBlockN_pack       = num_bits   == 4 ? 128 : 64;
     static constexpr int kBlockN_residual   = kBlockN_pack;
     static constexpr int kBlockP            = quant_mode == 1 ? kBlockN / pack_num : kBlockN;
     static constexpr int kBlockP_new_pack   = quant_mode == 1 ? kBlockN_pack / pack_num : kBlockN_pack;
@@ -108,7 +108,7 @@ struct Flash_fwd_kernel_traits : public Base {
     static constexpr int tile_paramsv_k   = kBlockN / 16;    
     static constexpr int tile_paramsv_k_r = kBlockN_residual / 16;
 
-    static constexpr int num_params = kBlockN_pack / group_size; // TODO: check 128
+    static constexpr int num_params = (kBlockN_pack + group_size - 1) / group_size; // TODO: check 128
 
     //
     // Tiled MMA
@@ -339,17 +339,17 @@ struct Flash_fwd_kernel_traits : public Base {
         make_tiled_copy(Copy_Atom<Gmem_copy_struct, ElementKVPack>{},
                         make_layout(make_shape(_32{}, _4{}), make_stride(_4{}, _1{})),
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
-    using GmemTileCopyV_Pack_2bit = decltype(
+    using GmemTileCopyV_Pack_8bit = decltype(
         make_tiled_copy(Copy_Atom<Gmem_copy_struct, ElementKVPack>{},
-                        make_layout(make_shape(_64{}, _2{}), make_stride(_2{}, _1{})),
+                        make_layout(make_shape(_16{}, _8{}), make_stride(_8{}, _1{})),
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
     using GmemTileCopyV_Pack_4bit = decltype(
         make_tiled_copy(Copy_Atom<Gmem_copy_struct, ElementKVPack>{},
                         make_layout(make_shape(_32{}, _4{}), make_stride(_4{}, _1{})),
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
     using GmemTileCopyV_Pack = std::conditional_t<
-        num_bits == 2,
-        GmemTileCopyV_Pack_2bit,
+        num_bits == 8,
+        GmemTileCopyV_Pack_8bit,
         GmemTileCopyV_Pack_4bit
     >;
     using GmemTileCopyKV_NewPack = decltype(
@@ -466,7 +466,7 @@ struct Flash_qpack_traits : public Base {
     static constexpr int kNThreads = kNWarps * 32;
     
     static constexpr int kBlockN           = kBlockN_;
-    static constexpr int kBlockN_pack      = num_bits   == 4 ? 128 : 256;
+    static constexpr int kBlockN_pack      = num_bits   == 4 ? 128 : 64;
     static constexpr int kBlockP           = quant_mode == 1 ? kBlockN / pack_num : kBlockN;
     static constexpr int kBlockK_params    = quant_mode == 1 ? kBlockN / group_size : kBlockN;
     static constexpr int kHeadDim          = kHeadDim_;
@@ -484,7 +484,7 @@ struct Flash_qpack_traits : public Base {
     static constexpr int tile_paramsk_k = kHeadDim / 16;
     static constexpr int tile_paramsv_k = kBlockN / 16;    // TODO: check 128
 
-    static constexpr int num_params = kBlockN_pack / group_size;
+    static constexpr int num_params = (kBlockN_pack + group_size - 1) / group_size;
 
     using TiledMma = TiledMMA<
         typename Base::MMA_Atom_Arch,
@@ -567,6 +567,10 @@ struct Flash_qpack_traits : public Base {
         make_tiled_copy(Copy_Atom<DefaultCopy, ElementKVPack>{},
                         make_layout(make_shape(_32{}, _4{}), make_stride(_4{}, _1{})),
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
+    using GmemTileCopyK_Pack_8bit = decltype(
+        make_tiled_copy(Copy_Atom<DefaultCopy, ElementKVPack>{},
+                        make_layout(make_shape(_16{}, _8{}), make_stride(_8{}, _1{})),
+                        Layout<Shape<_1, _8>>{}));
     using GmemTileCopyV_Pack = decltype(
         make_tiled_copy(Copy_Atom<DefaultCopy, ElementKVPack>{},
                         make_layout(make_shape(_64{}, _2{}), make_stride(_2{}, _1{})),

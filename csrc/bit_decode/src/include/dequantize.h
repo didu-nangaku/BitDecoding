@@ -383,6 +383,58 @@ struct dequant_kc_vt<4, SourceEngine, SourceLayout, TargetEngine, TargetLayout, 
     }
 };
 
+template<class SourceEngine, class SourceLayout,  
+         class TargetEngine, class TargetLayout,
+         class ScaleEngine,  class ScaleLayout,
+         class ZeroEngine,   class ZeroLayout>
+struct dequant_kc_vt<8, SourceEngine, SourceLayout, TargetEngine, TargetLayout, ScaleEngine, ScaleLayout, ZeroEngine, ZeroLayout> {
+    static constexpr int num_bits = 8;
+    CUTE_DEVICE static 
+    void apply(cute::Tensor<SourceEngine   ,SourceLayout   > const& source,  
+               cute::Tensor<TargetEngine   ,TargetLayout   > const& target,
+               cute::Tensor<ScaleEngine    ,ScaleLayout    > const& scales,
+               cute::Tensor<ZeroEngine     ,ZeroLayout     > const& zeros,
+               const int num_params) {
+        using TQ  = cute::uint16_t;
+        using TQ2 = cute::uint32_t;
+        using T   = typename TargetEngine::value_type;
+        using T2  = __half2;
+        const int pack_num            = 2 / num_params;
+        
+        // vectorize the source and target
+        auto scales_vec  = cute::recast<T2>(scales);
+        auto zeros_vec   = cute::recast<T2>(zeros);
+        auto source_vec  = cute::recast<TQ2>(source);
+        auto target_vec  = cute::recast<T2>(target);
+
+        const int channel_stride = cute::size<0>(source_vec);
+        const int scales_stride  = cute::size<0>(scales_vec);
+
+        CUTE_UNROLL
+        for (int i = 0; i < cute::size<0>(source_vec); ++i)     // 2
+        {
+            CUTE_UNROLL
+            for (int p = 0; p < cute::size<1>(source_vec); ++p) // 1
+            {
+                uint32_t src_raw = source_vec(i, p);
+                
+                int8_t b0 = (int8_t)(src_raw & 0xFF);
+                int8_t b1 = (int8_t)((src_raw >> 8) & 0xFF);
+                int8_t b2 = (int8_t)((src_raw >> 16) & 0xFF);
+                int8_t b3 = (int8_t)((src_raw >> 24) & 0xFF);
+                
+                half2 val01 = __halves2half2(__int2half_rn(b0), __int2half_rn(b1));
+                half2 val23 = __halves2half2(__int2half_rn(b2), __int2half_rn(b3));
+                
+                auto col_offset = p * 2;
+
+                target_vec(i, col_offset + 0) = __hfma2(val01, scales_vec(i + p * scales_stride), zeros_vec(i + p * scales_stride));
+                target_vec(i, col_offset + 1) = __hfma2(val23, scales_vec(i + 1 / pack_num * channel_stride + p * scales_stride), zeros_vec(i + 1 / pack_num * channel_stride + p * scales_stride));
+            }
+        }
+    }
+};
+
 template <int num_bits,
           class SourceEngine, class SourceLayout,  
           class TargetEngine, class TargetLayout,

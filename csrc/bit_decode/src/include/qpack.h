@@ -299,6 +299,76 @@ struct qpack_kc_vt<4, Tensor1, Tensor2, Tensor3, Tensor4, Tensor5> {
     }
 };
 
+template<typename Tensor1, typename Tensor2, typename Tensor3, typename Tensor4, typename Tensor5>
+struct qpack_kc_vt<8, Tensor1, Tensor2, Tensor3, Tensor4, Tensor5> {
+    static constexpr int num_bits = 8;  // Add this line
+    CUTE_DEVICE static 
+    void apply(Tensor1 &src, Tensor2 &dst, Tensor3 &scales_k, Tensor4 &zeros_k, Tensor5 &reduce_tmp, const int num_params) {
+        const float max_val      = float((1 << num_bits) - 1);
+        const int pack_num       = size<1>(src) / num_params;
+        const int channel_stride = size<0>(src);
+
+        // Declare per-channel tensors
+        using TensorChannel = decltype(make_fragment_like<float>(scales_k(_, 0)));
+        TensorChannel channel_max, channel_min, channel_range, channel_scales_inv, channel_zeros;
+        
+
+        CUTE_UNROLL
+        for (int k = 0; k < size<2>(src); ++k) {
+            // Perform per-channel max and min reductions
+            quant::reduce_max(src(_, _, k), channel_max, reduce_tmp, num_params);
+            quant::reduce_min(src(_, _, k), channel_min, reduce_tmp, num_params);
+
+            // Compute per-channel scale inverses and zeros
+            CUTE_UNROLL
+            for (int i = 0; i < size(channel_max); ++i) {
+                float max_i = float(channel_max(i));
+                float min_i = float(channel_min(i));
+                float range = max_i - min_i;
+                // Avoid division by zero
+                float scale_inv = (range > 0.0f) ? (max_val / range) : 0.0f;
+                channel_scales_inv(i) = scale_inv;
+                channel_zeros(i) = min_i;
+                // Store scales and zeros
+                scales_k(i, k) = scale_inv == 0 ? 0.0f : 1.0f / scale_inv;  // Store actual scale
+                zeros_k(i, k) = min_i;
+            }
+
+            // Quantize and pack the tensor
+            CUTE_UNROLL
+            for (int i = 0; i < size<0>(src); ++i) {
+
+                CUTE_UNROLL
+                for (int jj = 0; jj < size<1>(src); jj += 2) {
+
+                    // Load 2 values and convert to float
+                    float val0 = float(src(i, jj,     k)) - channel_zeros(i + (jj    ) / pack_num * channel_stride);
+                    float val1 = float(src(i, jj + 1, k)) - channel_zeros(i + (jj + 1) / pack_num * channel_stride);
+
+                    // Apply scale inverses
+                    val0 *= channel_scales_inv(i + (jj    ) / pack_num * channel_stride);
+                    val1 *= channel_scales_inv(i + (jj + 1) / pack_num * channel_stride);
+
+                    // Round and clamp the values
+                    val0 = fminf(fmaxf(roundf(val0), 0.0f), max_val);
+                    val1 = fminf(fmaxf(roundf(val1), 0.0f), max_val);
+
+                    // Pack the 2 quantized values into a 16-bit integer
+                    uint16_t packed = 0;
+                    packed |= (static_cast<uint16_t>(static_cast<uint8_t>(val1)) & 0xFF);
+                    packed <<= 8;
+                    packed |= (static_cast<uint16_t>(static_cast<uint8_t>(val0)) & 0xFF);
+
+                    // Store the packed value
+                    dst(i, jj / 2, k) = packed;
+                }
+            }
+        }
+
+    }
+};
+
+
 template<int num_bits, typename Tensor1, typename Tensor2, typename Tensor3, typename Tensor4, typename Tensor5>
 CUTE_DEVICE
 void qpack_Kchannel_Vtensor(Tensor1 &src, Tensor2 &dst, 

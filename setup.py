@@ -131,8 +131,10 @@ if not SKIP_CUDA_BUILD:
                 "csrc/bit_decode/src/genfile/flash_fwd_hdim128_fp16_sm80.cu",
                 "csrc/bit_decode/src/genfile/flash_qpack_hdim128_fp16_sm80_2bit.cu",
                 "csrc/bit_decode/src/genfile/flash_qpack_hdim128_fp16_sm80_4bit.cu",
+                "csrc/bit_decode/src/genfile/flash_qpack_hdim128_fp16_sm80_8bit.cu",
                 "csrc/bit_decode/src/genfile/flash_fwd_split_hdim128_fp16_sm80_2bit.cu",
                 "csrc/bit_decode/src/genfile/flash_fwd_split_hdim128_fp16_sm80_4bit.cu",
+                "csrc/bit_decode/src/genfile/flash_fwd_split_hdim128_fp16_sm80_8bit.cu",
             ],
             extra_compile_args={
                 "cxx": ["-O3", "-std=c++17"] + generator_flag,

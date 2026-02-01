@@ -68,7 +68,10 @@ def main():
         pad_token='</s>'      # Add this line
     )
 
-    dataset = load_dataset('gsm8k', 'main')
+    dataset = load_dataset(
+    "parquet",
+    data_files={"train": "/home/zhangyan/models/gsm8k/main/train-00000-of-00001.parquet"}
+    )
 
     prompt = ''
     for i in range(15):
