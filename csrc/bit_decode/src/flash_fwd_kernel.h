@@ -132,6 +132,44 @@ inline __device__ void compute_attn_1rowblock_residualkv(const Params &params, c
     const int residual_len      = params.new_lens;
     const int n_blocks_residual = cute::ceil_div(residual_len, kBlockN_residual);
 
+    if (n_blocks_residual == 0) {
+        const index_t row_offset_o = binfo.q_offset(params.o_batch_stride, params.o_row_stride, bidb)
+            + m_block * kBlockM * params.o_row_stride + bidh * params.o_head_stride;
+        const index_t row_offset_oaccum = (((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q
+            + m_block * kBlockM) * params.d_rounded;
+        const index_t row_offset_lseaccum = ((n_split_idx * params.b + bidb) * params.h + bidh) * params.seqlen_q + m_block * kBlockM;
+        Tensor gOaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementO *>(Split ? params.oaccum_ptr : params.o_ptr) + (Split ? row_offset_oaccum : row_offset_o)),
+                                      Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                                     make_stride(Split ? kHeadDim : params.o_row_stride, _1{}));
+        Tensor gLSEaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(Split ? params.softmax_lseaccum_ptr : params.softmax_lse_ptr) + row_offset_lseaccum),
+                                      Shape<Int<kBlockM>>{}, Stride<_1>{});
+
+        GmemTiledCopyO gmem_tiled_copy_Oaccum;
+        auto gmem_thr_copy_Oaccum = gmem_tiled_copy_Oaccum.get_thread_slice(tidx);
+        Tensor tOgOaccum = gmem_thr_copy_Oaccum.partition_D(gOaccum);
+        Tensor tOrOaccum = make_tensor<ElementO>(shape(tOgOaccum));
+        clear(tOrOaccum);
+        // Construct identity layout for sO
+        Tensor cO = make_identity_tensor(make_shape(size<0>(gOaccum), size<1>(gOaccum)));    // (BLK_M,BLK_K) -> (blk_m,blk_k)
+        // Repeat the partitioning with identity layouts
+        Tensor tOcO = gmem_thr_copy_Oaccum.partition_D(cO);
+        Tensor tOpO = make_tensor<bool>(make_shape(size<2>(tOgOaccum)));
+        if (!Is_even_K) {
+            #pragma unroll
+            for (int k = 0; k < size(tOpO); ++k) { tOpO(k) = get<1>(tOcO(0, 0, k)) < params.d; }
+        }
+        // Clear_OOB_K must be false since we don't want to write zeros to gmem
+        flash::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
+            gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM
+        );
+        #pragma unroll
+        for (int m = 0; m < size<1>(tOgOaccum); ++m) {
+            const int row = get<0>(tOcO(0, m, 0));
+            if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) { gLSEaccum(row) = Split ? -INFINITY : INFINITY; }
+        }
+        return;
+    }
+
     const index_t row_offset_knew        = bidb * params.knew_batch_stride + ((n_blocks_residual - 1) * kBlockN_residual) * params.knew_row_stride 
         + (bidh / params.h_h_k_ratio) * params.knew_head_stride;
     const index_t row_offset_knew_pack   = bidb * params.k_pack_new_batch_stride + 0
@@ -224,11 +262,11 @@ inline __device__ void compute_attn_1rowblock_residualkv(const Params &params, c
     //
 
     using TensorParamsKC          = decltype(make_tensor<half_t>(make_shape(Int<4 * num_params>{}, Int<tile_paramsk_m>{}, Int<tile_paramsk_k>{})));
-    using TensorParamsVG          = decltype(make_tensor<half_t>(make_shape(Int<num_bits * num_params>{}, Int<tile_paramsv_k>{})));
+    using TensorParamsVG          = decltype(make_tensor<half_t>(make_shape(Int<4 * num_params>{}, Int<tile_paramsv_k>{})));
     using TensorParamsG           = decltype(make_tensor<half_t>(make_shape(Int<tile_paramsk_g>{})));
     using TensorParamsKC_residual = decltype(make_tensor<half_t>(make_shape(Int<4 * num_params>{}, Int<tile_paramsk_k>{})));
     using TensorParamsKT_residual = decltype(make_tensor<half_t>(make_shape(Int<tile_paramsk_g_r>{})));
-    using TensorParamsVT_residual = decltype(make_tensor<half_t>(make_shape(Int<num_bits * num_params>{}, Int<tile_paramsv_k_r>{})));
+    using TensorParamsVT_residual = decltype(make_tensor<half_t>(make_shape(Int<4 * num_params>{}, Int<tile_paramsv_k_r>{})));
     
     TensorParamsKC tScales_k_c, tZeros_k_c;
     TensorParamsVG tScales_v_c, tZeros_v_c;
@@ -401,7 +439,7 @@ inline __device__ void compute_attn_1rowblock_residualkv(const Params &params, c
         if (params.new_lens == residual_block_size) {
             if (Kernel_traits::quant_mode == 1) {
                 quant::qpack_Kchannel_Vtensor<num_bits>(tSrK_residual, tSrK_new_pack, tScales_k_cr, tZeros_k_cr, sReduce_tmp, num_params);
-                quant::pack_Kchannel_store(
+                quant::pack_Kchannel_store<kHeadDim>(
                     smem_tiled_copy_kv_pack, tSrK_pack_r2s_view, tSsK_pack_r2s,
                     gmem_tiled_copy_kv_newpack, tKsK_new_pack_g2s, tKgK_new_pack_g2s,
                     tScales_k_h2_cr, tZeros_k_h2_cr, gK_new_params,
@@ -410,7 +448,7 @@ inline __device__ void compute_attn_1rowblock_residualkv(const Params &params, c
             } else {
                 // Quant, Pack and Store K
                 quant::quant_Ktensor(tSrK_residual, tSrK_new_pack, tScales_k_tr, tZeros_k_tr, num_params);
-                quant::pack_Ktensor_store(
+                quant::pack_Ktensor_store<kBlockN_pack>(
                     smem_tiled_copy_kv_pack, tSrK_pack_r2s_view, tSsK_pack_r2s,
                     gmem_tiled_copy_kv_newpack, tKsK_new_pack_g2s, tKgK_new_pack_g2s,
                     tScales_k_h2_tr, tZeros_k_h2_tr, gK_new_params,
@@ -774,11 +812,11 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     //
 
     using TensorParamsKC          = decltype(make_tensor<half_t>(make_shape(Int<4 * num_params>{}, Int<tile_paramsk_m>{}, Int<tile_paramsk_k>{})));
-    using TensorParamsVG          = decltype(make_tensor<half_t>(make_shape(Int<num_bits * num_params>{}, Int<tile_paramsv_k>{})));
+    using TensorParamsVG          = decltype(make_tensor<half_t>(make_shape(Int<4 * num_params>{}, Int<tile_paramsv_k>{})));
     using TensorParamsG           = decltype(make_tensor<half_t>(make_shape(Int<tile_paramsk_g>{})));
     using TensorParamsKC_residual = decltype(make_tensor<half_t>(make_shape(Int<4 * num_params>{}, Int<tile_paramsk_k>{})));
     using TensorParamsKT_residual = decltype(make_tensor<half_t>(make_shape(Int<tile_paramsk_g_r>{})));
-    using TensorParamsVT_residual = decltype(make_tensor<half_t>(make_shape(Int<num_bits * num_params>{}, Int<tile_paramsv_k_r>{})));
+    using TensorParamsVT_residual = decltype(make_tensor<half_t>(make_shape(Int<4 * num_params>{}, Int<tile_paramsv_k_r>{})));
     
     TensorParamsKC tScales_k_c, tZeros_k_c;
     TensorParamsVG tScales_v_c, tZeros_v_c;
@@ -935,6 +973,35 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         clear(acc_s);
         flash::cp_async_wait<0>();
         __syncthreads();
+
+        #if DEBUG
+        if (threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && masking_step == 0) {
+            printf("\n===== INT%d K-channel Debug (splitkv first iter) =====\n", num_bits);
+            printf("kBlockM=%d kBlockN=%d kBlockP=%d kHeadDim=%d kHeadDim_k=%d kHeadDim_pack=%d\n",
+                   kBlockM, kBlockN, kBlockP, kHeadDim, kHeadDim_k, kHeadDim_pack);
+            printf("num_params=%d pack_num=%d group_size=%d\n",
+                   num_params, int(16/num_bits), group_size);
+            printf("-- sK_pack          : "); print(sK_pack.layout()); printf("\n");
+            printf("-- sK_pack_transposed: "); print(sK_pack_transposed.layout()); printf("\n");
+            printf("-- sK_dequant       : "); print(sK_dequant.layout()); printf("\n");
+            printf("-- sK_params        : "); print(sK_params.layout()); printf("\n");
+            printf("-- sV_pack          : "); print(sV_pack.layout()); printf("\n");
+            printf("-- sVt_pack         : "); print(sVt_pack.layout()); printf("\n");
+            printf("-- sV_params        : "); print(sV_params.layout()); printf("\n");
+            printf("-- tSrK_pack  (reg fragment): "); print(tSrK_pack.layout()); printf("  size=%d\n", int(size(tSrK_pack)));
+            printf("-- tSrK_dequant (reg frag)  : "); print(tSrK_dequant.layout()); printf("  size=%d\n", int(size(tSrK_dequant)));
+            printf("-- tOrVt_pack (reg fragment) : "); print(tOrVt_pack.layout()); printf("  size=%d\n", int(size(tOrVt_pack)));
+            printf("-- tOrVt_dequant (reg frag)  : "); print(tOrVt_dequant.layout()); printf("  size=%d\n", int(size(tOrVt_dequant)));
+            printf("-- tSsK_pack (smem src part) : "); print(tSsK_pack.layout()); printf("\n");
+            printf("-- tOsVt_pack (smem src part): "); print(tOsVt_pack.layout()); printf("\n");
+            printf("-- tScales_k_h2_c : "); print(tScales_k_h2_c.layout()); printf("  size=%d\n", int(size(tScales_k_h2_c)));
+            printf("-- tZeros_k_h2_c  : "); print(tZeros_k_h2_c.layout()); printf("  size=%d\n", int(size(tZeros_k_h2_c)));
+            printf("-- tScales_v_h2   : "); print(tScales_v_h2.layout()); printf("  size=%d\n", int(size(tScales_v_h2)));
+            printf("-- acc_s          : "); print(acc_s.layout()); printf("  size=%d\n", int(size(acc_s)));
+            printf("-- acc_o          : "); print(acc_o.layout()); printf("  size=%d\n", int(size(acc_o)));
+            printf("===== End Debug =====\n\n");
+        }
+        #endif
 
         // Advance gV
         if (masking_step > 0) {
@@ -1193,7 +1260,21 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     __syncthreads();
     Tensor lse = softmax.template normalize_softmax_lse</*Is_dropout=*/false, Split>(acc_o, sReduce_tmp, params.scale_softmax);
     __syncthreads();
-    // if (cute::thread0()) { print(lse); }
+
+    // NaN check for debugging
+    if (threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
+        bool has_nan = false;
+        for (int ii = 0; ii < size(acc_o); ++ii) {
+            if (isnan(acc_o(ii))) { has_nan = true; break; }
+        }
+        if (has_nan) {
+            printf("[splitkv n_split=%d] NaN in acc_o! lse: ", n_split_idx);
+            for (int ii = 0; ii < min(4, int(size(lse))); ++ii) printf("%f ", lse(ii));
+            printf("\n  acc_o first 8: ");
+            for (int ii = 0; ii < min(8, int(size(acc_o))); ++ii) printf("%f ", acc_o(ii));
+            printf("\n");
+        }
+    }
 
     Tensor sOaccum = make_tensor(make_smem_ptr(reinterpret_cast<ElementO *>(smem_)), typename Kernel_traits::SmemLayoutO{}); // (SMEM_M,SMEM_N)
     // Partition sO to match the accumulator partitioning
@@ -1450,7 +1531,7 @@ inline __device__ void compute_qpack_1rowblock(const Params &params, const int b
 
     // quantize kv
     using TensorParamsKC = decltype(make_tensor<half_t>(make_shape(Int<4 * num_params>{}, Int<tile_paramsk_k>{})));
-    using TensorParamsVG = decltype(make_tensor<half_t>(make_shape(Int<num_bits * num_params>{}, Int<tile_paramsv_k>{}))); // TODO: need to change, hardcode num_bits
+    using TensorParamsVG = decltype(make_tensor<half_t>(make_shape(Int<4 * num_params>{}, Int<tile_paramsv_k>{})));
     using TensorParamsG  = decltype(make_tensor<half_t>(make_shape(Int<tile_paramsk_g>{})));
     
     TensorParamsKC tScales_k_c, tZeros_k_c;
@@ -1479,12 +1560,25 @@ inline __device__ void compute_qpack_1rowblock(const Params &params, const int b
 
     // const int num_params_2 = num_bits == 2 ? num_params / 2 : num_params;
     const int num_params_2 = num_params;
+    // V-tensor params: row dimension = kBlockN, scales in [0, kBlockN/2), zeros in [kBlockN/2, kBlockN)
+    constexpr int kVParamBlockSize = kBlockN;         // V params 行维度总大小
+    constexpr int kVParamHalfSize  = kBlockN / 2;     // V params 行维度半分点
+    // K-channel params: col dimension = kHeadDim, scales in [0, kHeadDim/2), zeros in [kHeadDim/2, kHeadDim)
+    constexpr int kKParamHalfSize  = kHeadDim / 2;    // K-channel params 列维度半分点 = 64
+
     CUTE_UNROLL
     for (int i = 0; i < size<1>(tScales_v_h2); ++i) {
         CUTE_UNROLL
         for (int j = 0; j < size<0>(tScales_v_h2); ++j) {
-            gV_params(128 * (i / 8) + 0  + 8 * (i % 8) + 4 * (j / num_params_2) + tidx % 4, j % num_params_2) = tScales_v_h2(j, i);
-            gV_params(128 * (i / 8) + 64 + 8 * (i % 8) + 4 * (j / num_params_2) + tidx % 4, j % num_params_2) = tZeros_v_h2(j, i);
+            int idx_scale = kVParamBlockSize * (i / 8) + 0  + 8 * (i % 8) + 4 * (j / num_params_2) + tidx % 4;
+            if (idx_scale < kBlockN) {
+                gV_params(idx_scale, j % num_params_2) = tScales_v_h2(j, i);
+            }
+
+            int idx_zero = kVParamBlockSize * (i / 8) + kVParamHalfSize + 8 * (i % 8) + 4 * (j / num_params_2) + tidx % 4;
+            if (idx_zero < kBlockN) {
+                gV_params(idx_zero, j % num_params_2) = tZeros_v_h2(j, i);
+            }
         }
     }
 
@@ -1494,14 +1588,21 @@ inline __device__ void compute_qpack_1rowblock(const Params &params, const int b
             CUTE_UNROLL
             for (int j = 0; j < size<0>(tScales_k_h2_c); ++j) {
                 gK_params(j % num_params, 0  + 8 * i + 4 * (j / num_params) + tidx % 4) = tScales_k_h2_c(j, i);
-                gK_params(j % num_params, 64 + 8 * i + 4 * (j / num_params) + tidx % 4) = tZeros_k_h2_c(j, i);
+                gK_params(j % num_params, kKParamHalfSize + 8 * i + 4 * (j / num_params) + tidx % 4) = tZeros_k_h2_c(j, i);
             }
         }
     } else {
+        // K-tensor params: row dimension = kBlockN, scales in [0, kBlockN/2), zeros in [kBlockN/2, kBlockN)
+        constexpr int kKTensorParamHalfSize = kBlockN / 2;
         CUTE_UNROLL
         for (int j = 0; j < size<0>(tScales_k_h2_g); ++j) {
-            gK_params(0  + 32 * (j / num_params) + tidx / 4, j % num_params) = tScales_k_h2_g(j);
-            gK_params(64 + 32 * (j / num_params) + tidx / 4, j % num_params) = tZeros_k_h2_g(j);
+            int idx_scale = 0  + 32 * (j / num_params) + tidx / 4;
+            if (idx_scale < kBlockN) 
+                gK_params(idx_scale, j % num_params) = tScales_k_h2_g(j);
+            
+            int idx_zero = kKTensorParamHalfSize + 32 * (j / num_params) + tidx / 4;
+            if (idx_zero < kBlockN)
+                gK_params(idx_zero, j % num_params) = tZeros_k_h2_g(j);
         }
     }
     

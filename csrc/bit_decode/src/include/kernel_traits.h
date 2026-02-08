@@ -72,7 +72,7 @@ struct Flash_fwd_kernel_traits : public Base {
     static constexpr int num_bits   = num_bits_;
     static constexpr int pack_num   = 16 / num_bits;
 
-    static constexpr int residual_block_size = num_bits == 4 ? 128 : 64;
+    static constexpr int residual_block_size = 128;
 
     // The number of threads.
     static constexpr int kNWarps    = kNWarps_;
@@ -80,12 +80,12 @@ struct Flash_fwd_kernel_traits : public Base {
 
     static constexpr int kBlockM            = kBlockM_;
     static constexpr int kBlockN            = kBlockN_;
-    static constexpr int kBlockN_pack       = num_bits   == 4 ? 128 : 64;
+    static constexpr int kBlockN_pack       = 128;  // unified for all num_bits
     static constexpr int kBlockN_residual   = kBlockN_pack;
     static constexpr int kBlockP            = quant_mode == 1 ? kBlockN / pack_num : kBlockN;
     static constexpr int kBlockP_new_pack   = quant_mode == 1 ? kBlockN_pack / pack_num : kBlockN_pack;
-    static constexpr int kBlockK_params     = quant_mode == 1 ? kBlockN / group_size : kBlockN;
-    static constexpr int kBlockK_params_new = quant_mode == 1 ? kBlockN_pack / group_size : kBlockN_pack;
+    static constexpr int kBlockK_params     = quant_mode == 1 ? (kBlockN + group_size - 1) / group_size : kBlockN;
+    static constexpr int kBlockK_params_new = quant_mode == 1 ? (kBlockN_pack + group_size - 1) / group_size : kBlockN_pack;
     static constexpr int kHeadDim           = kHeadDim_;
     static constexpr int kHeadDim_pack      = kHeadDim / pack_num; 
     static constexpr int kHeadDim_k         = quant_mode == 1 ? kHeadDim : kHeadDim_pack;
@@ -116,15 +116,15 @@ struct Flash_fwd_kernel_traits : public Base {
 
     using TiledMma = TiledMMA<
         typename Base::MMA_Atom_Arch,
-        Layout<Shape<Int<1>,_4,_1>>,  
-        Tile<Int<16>, Int<128>, _16>>;
+        Layout<Shape<Int<1>, Int<kNWarps>, Int<1>>>,  
+        Tile<Int<16>, Int<kBlockN>, Int<16>>>;
 
     using TiledMmaKV_i4 = TiledMMA<
         typename Base::MMA_Atom_Arch,
-        Layout<Shape<Int<1>,_4,_1>>,  
-        Tile<Int<16>, Int<32>, _16>>;
+        Layout<Shape<Int<1>, Int<kNWarps>, Int<1>>>,  
+        Tile<Int<16>, Int<kHeadDim_pack>, Int<16>>>;  // N dim = kHeadDim_pack (INT4=32, INT8=64)
 
-    using TiledMma_residual = TiledMmaKV_i4;
+    using TiledMma_residual = TiledMma;
 
     //
     // Shared memory layout
@@ -141,9 +141,15 @@ struct Flash_fwd_kernel_traits : public Base {
         Shape<Int<kBlockM>, Int<kHeadDim>>{}));
 
     // K
+    // SmemLayoutKPack      = kBlockP         x kHeadDim_k      (splitkv kernel)
+    // SmemLayoutKResidual  = kBlockN_residual x kHeadDim        (residual kernel)
+    // SmemLayoutKNewPack   = kBlockP_new_pack x kHeadDim_k      (residual kernel)
+    static constexpr int kSmemKpackElems = (kBlockP * kHeadDim_k > kBlockN_residual * kHeadDim)
+                                         ? kBlockP * kHeadDim_k
+                                         : kBlockN_residual * kHeadDim;
     using SmemLayoutKSize = decltype(
-        make_layout(make_shape(Int<kBlockN_residual>{}, Int<kHeadDim>{}),
-                    make_stride(Int<kHeadDim>{}, Int<1>{})));
+        make_layout(make_shape(Int<kSmemKpackElems>{}),
+                    make_stride(Int<1>{})));
     using SmemLayoutAtomK = decltype(
         make_layout(make_shape(Int<8>{}, Int<kHeadDim>{}),
                     make_stride(Int<kHeadDim>{}, Int<1>{})));
@@ -202,9 +208,16 @@ struct Flash_fwd_kernel_traits : public Base {
     >;
 
     // V
+    // smem_Vpack must be large enough for all layouts that alias it:
+    //   SmemLayoutVPack      = kBlockN     x kHeadDim_pack     (splitkv kernel)
+    //   SmemLayoutVResidual  = kBlockN_residual x kHeadDim     (residual kernel)
+    //   SmemLayoutVNewPack   = kBlockN_pack x kHeadDim_pack    (residual kernel)
+    static constexpr int kSmemVpackElems = (kBlockN * kHeadDim_pack > kBlockN_residual * kHeadDim)
+                                         ? kBlockN * kHeadDim_pack
+                                         : kBlockN_residual * kHeadDim;
     using SmemLayoutVSize = decltype(
-        make_layout(make_shape(Int<kBlockN_residual>{}, Int<kHeadDim>{}),
-                    make_stride(Int<kHeadDim>{}, Int<1>{})));
+        make_layout(make_shape(Int<kSmemVpackElems>{}),
+                    make_stride(Int<1>{})));
     using SmemLayoutVtransposed     = decltype(
         composition(SmemLayoutKV{}, make_layout(Shape<Int<kHeadDim>, Int<kBlockN>>{}, GenRowMajor{})));
     using SmemLayoutVtransposedNoSwizzle    = decltype(get_nonswizzle_portion(SmemLayoutVtransposed{}));
@@ -341,8 +354,8 @@ struct Flash_fwd_kernel_traits : public Base {
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
     using GmemTileCopyV_Pack_8bit = decltype(
         make_tiled_copy(Copy_Atom<Gmem_copy_struct, ElementKVPack>{},
-                        make_layout(make_shape(_16{}, _8{}), make_stride(_8{}, _1{})),
-                        Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
+                        make_layout(make_shape(_32{}, _4{}), make_stride(_4{}, _1{})),
+                        Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store (kHeadDim_pack=64)
     using GmemTileCopyV_Pack_4bit = decltype(
         make_tiled_copy(Copy_Atom<Gmem_copy_struct, ElementKVPack>{},
                         make_layout(make_shape(_32{}, _4{}), make_stride(_4{}, _1{})),
@@ -466,9 +479,9 @@ struct Flash_qpack_traits : public Base {
     static constexpr int kNThreads = kNWarps * 32;
     
     static constexpr int kBlockN           = kBlockN_;
-    static constexpr int kBlockN_pack      = num_bits   == 4 ? 128 : 64;
+    static constexpr int kBlockN_pack      = 128;  // unified for all num_bits
     static constexpr int kBlockP           = quant_mode == 1 ? kBlockN / pack_num : kBlockN;
-    static constexpr int kBlockK_params    = quant_mode == 1 ? kBlockN / group_size : kBlockN;
+    static constexpr int kBlockK_params    = quant_mode == 1 ? (kBlockN + group_size - 1) / group_size : kBlockN;
     static constexpr int kHeadDim          = kHeadDim_;
     static constexpr int kHeadDim_pack     = kHeadDim / pack_num; // TODO
     static constexpr int kHeadDim_k        = quant_mode == 1 ? kHeadDim : kHeadDim_pack;
@@ -480,7 +493,7 @@ struct Flash_qpack_traits : public Base {
     static constexpr int kSwizzle    = kBlockKSmem == 32 ? 2 : 3;
 
     static constexpr int tile_paramsk_g = kBlockN / 32 * (kBlockN / group_size); // TODO: check
-    static constexpr int tile_paramsk_j = kBlockN / group_size;
+    static constexpr int tile_paramsk_j = (kBlockN + group_size - 1) / group_size;
     static constexpr int tile_paramsk_k = kHeadDim / 16;
     static constexpr int tile_paramsv_k = kBlockN / 16;    // TODO: check 128
 
@@ -489,12 +502,12 @@ struct Flash_qpack_traits : public Base {
     using TiledMma = TiledMMA<
         typename Base::MMA_Atom_Arch,
         Layout<Shape<Int<1>,_4,_1>>,  
-        Tile<Int<16>, _128, _16>>;
+        Tile<Int<16>, Int<kBlockN>, _16>>;
 
     using TiledMmaK_i4 = TiledMMA<
         typename Base::MMA_Atom_Arch,
         Layout<Shape<Int<1>,_4,_1>>,  
-        Tile<Int<16>, Int<32>, _16>>;
+        Tile<Int<16>, Int<kHeadDim_pack>, _16>>;  // N dim = kHeadDim_pack (INT4=32, INT8=64)
 
     using SmemLayoutAtomKV_SW = decltype(
         composition(Swizzle<kSwizzle, 3, 3>{},
@@ -563,18 +576,33 @@ struct Flash_qpack_traits : public Base {
         make_tiled_copy(Copy_Atom<SM80_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>, Element>{},
                         GmemLayoutAtom{},
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per read
-    using GmemTileCopyK_Pack = decltype(
+    using GmemTileCopyK_Pack_4bit = decltype(
         make_tiled_copy(Copy_Atom<DefaultCopy, ElementKVPack>{},
                         make_layout(make_shape(_32{}, _4{}), make_stride(_4{}, _1{})),
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
     using GmemTileCopyK_Pack_8bit = decltype(
         make_tiled_copy(Copy_Atom<DefaultCopy, ElementKVPack>{},
-                        make_layout(make_shape(_16{}, _8{}), make_stride(_8{}, _1{})),
-                        Layout<Shape<_1, _8>>{}));
-    using GmemTileCopyV_Pack = decltype(
+                        make_layout(make_shape(_32{}, _4{}), make_stride(_4{}, _1{})),
+                        Layout<Shape<_1, _8>>{}));  // kBlockP=kBlockN/2, kHeadDim_k=128
+    using GmemTileCopyK_Pack = std::conditional_t<
+        num_bits == 8,
+        GmemTileCopyK_Pack_8bit,
+        GmemTileCopyK_Pack_4bit
+    >;
+    using GmemTileCopyV_Pack_4bit = decltype(
         make_tiled_copy(Copy_Atom<DefaultCopy, ElementKVPack>{},
                         make_layout(make_shape(_64{}, _2{}), make_stride(_2{}, _1{})),
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
+    using GmemTileCopyV_Pack_8bit = decltype(
+        make_tiled_copy(Copy_Atom<DefaultCopy, ElementKVPack>{},
+                        make_layout(make_shape(_32{}, _4{}), make_stride(_4{}, _1{})),
+                        Layout<Shape<_1, _8>>{}));  // kBlockN=128, kHeadDim_pack=64
+    
+    using GmemTileCopyV_Pack = std::conditional_t<
+        num_bits == 8,
+        GmemTileCopyV_Pack_8bit,
+        GmemTileCopyV_Pack_4bit
+    >;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

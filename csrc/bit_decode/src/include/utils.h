@@ -264,7 +264,7 @@ __forceinline__ __device__ void gemm_Kchannel(Tensor0 &acc, Tensor1 &tCrA,
 
     #pragma unroll
     for (int i = 0; i < size<2>(tCrA); ++i) {
-        quant::load_params_Kchannel(tCrB_scales, tCrB_zeros, sK_params, threadIdx.x, i, num_params);
+        quant::load_params_Kchannel<num_bits>(tCrB_scales, tCrB_zeros, sK_params, threadIdx.x, i, num_params);
     }
 
     if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, _0{}), tCrA_copy_view(_, _, _0{})); }

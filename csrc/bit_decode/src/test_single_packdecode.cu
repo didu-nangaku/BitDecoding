@@ -47,7 +47,7 @@ void TestDecodingKernelCorrectness(int seqlen_kv, const std::string& quant_mode,
     torch::Tensor V_unpad = V_device.reshape({bs * seqlen_kv, num_heads_kv, head_dim});
 
     auto cu_seqlens_k = torch::arange(0, (bs + 1) * seqlen_kv, seqlen_kv, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
-    std::optional<at::Tensor> opt_block_table = std::nullopt;
+    c10::optional<at::Tensor> opt_block_table = std::nullopt;
 
     kvcache_qpack<num_bits>(
         K_unpad, k_pack, k_params,
@@ -61,14 +61,26 @@ void TestDecodingKernelCorrectness(int seqlen_kv, const std::string& quant_mode,
 
     // mha_fwd_kvcache
     const float sm_scale = 1 / std::sqrt(float(head_dim));
-    auto out = mha_fwd_kvcache<num_bits>(Q_device, 
-                                         k_pack, k_params,
-                                         v_pack, v_params,
-                                         opt_block_table,
-                                         sm_scale, 
-                                         quant_mode,
-                                         group_size);
     
+    c10::optional<const at::Tensor> opt_K_new = c10::nullopt;
+    c10::optional<const at::Tensor> opt_V_new = c10::nullopt;
+    c10::optional<const at::Tensor> opt_seqlens_k = c10::nullopt;
+    at::Tensor k_pack_new = torch::empty({0}, Q_device.options());
+    at::Tensor k_params_new = torch::empty({0}, Q_device.options());
+    at::Tensor v_pack_new = torch::empty({0}, Q_device.options());
+    at::Tensor v_params_new = torch::empty({0}, Q_device.options());
+
+    auto [out, _k_new, _kp_new, _v_new, _vp_new] = mha_fwd_kvcache<num_bits>(
+        Q_device, 
+        k_pack, k_params,
+        v_pack, v_params,
+        opt_K_new, opt_V_new, opt_seqlens_k,
+        k_pack_new, k_params_new, v_pack_new, v_params_new,
+        opt_block_table,
+        sm_scale, 
+        quant_mode,
+        group_size
+    );
     torch::Tensor out_cpu = out.to(torch::kCPU);
 
     // CPU reference
@@ -110,7 +122,7 @@ int main() {
     const int head_dim     = 128;
     
     const std::string quant_mode = "k-channel";
-    const int num_bits     = 4;
+    const int num_bits     = 8;
     const int group_size   = 128;
     
     int seqlen_kv = 1024;

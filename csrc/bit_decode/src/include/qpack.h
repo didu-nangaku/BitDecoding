@@ -541,7 +541,8 @@ void quant_Ktensor(Tensor1 &src, Tensor2 &dst,
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template<typename TiledCopyRS, typename Tensor0, typename Tensor1, 
+template<int kBlockN,
+         typename TiledCopyRS, typename Tensor0, typename Tensor1, 
          typename TiledCopySG, typename Tensor2, typename Tensor3,
          typename Tensor4, typename Tensor5, typename Tensor6>
 CUTE_DEVICE
@@ -558,15 +559,18 @@ void pack_Ktensor_store(TiledCopyRS smem_tiled_copy, Tensor0 &src_r2s, Tensor1 &
     __syncthreads();
 
     // copy params from register to global memory
+    // K-tensor params: row dimension = kBlockN, scales in [0, kBlockN/2), zeros in [kBlockN/2, kBlockN)
+    constexpr int kParamHalfSize = kBlockN / 2;
     CUTE_UNROLL
     for (int j = 0; j < size<0>(scales); ++j) {
-        params(0  + 32 * (j / num_params) + threadIdx.x / 4, j % num_params) = scales(j);
-        params(64 + 32 * (j / num_params) + threadIdx.x / 4, j % num_params) = zeros(j);
+        params(0              + 32 * (j / num_params) + threadIdx.x / 4, j % num_params) = scales(j);
+        params(kParamHalfSize + 32 * (j / num_params) + threadIdx.x / 4, j % num_params) = zeros(j);
     }
     __syncthreads();
 }
 
-template<typename TiledCopyRS, typename Tensor0, typename Tensor1, 
+template<int kHeadDim,
+         typename TiledCopyRS, typename Tensor0, typename Tensor1, 
          typename TiledCopySG, typename Tensor2, typename Tensor3,
          typename Tensor4, typename Tensor5, typename Tensor6>
 CUTE_DEVICE
@@ -583,12 +587,14 @@ void pack_Kchannel_store(TiledCopyRS smem_tiled_copy, Tensor0 &src_r2s, Tensor1 
     __syncthreads();
 
     // copy params from register to global memory
+    // K-channel params: col dimension = kHeadDim, scales in [0, kHeadDim/2), zeros in [kHeadDim/2, kHeadDim)
+    constexpr int kParamHalfSize = kHeadDim / 2;
     CUTE_UNROLL
     for (int i = 0; i < size<1>(scales); ++i) {
         CUTE_UNROLL
         for (int j = 0; j < size<0>(scales); ++j) {
-            params(j % num_params, 0  + 8 * i + 4 * (j / num_params) + threadIdx.x % 4) = scales(j, i);
-            params(j % num_params, 64 + 8 * i + 4 * (j / num_params) + threadIdx.x % 4) = zeros(j, i);
+            params(j % num_params, 0              + 8 * i + 4 * (j / num_params) + threadIdx.x % 4) = scales(j, i);
+            params(j % num_params, kParamHalfSize + 8 * i + 4 * (j / num_params) + threadIdx.x % 4) = zeros(j, i);
         }
     }
     __syncthreads();
@@ -617,13 +623,17 @@ void pack_Vtensor_store(TiledCopyRS smem_tiled_copy, Tensor0 &src_r2s, Tensor1 &
     __syncthreads();
 
     // copy params from register to global memory
+    // V-tensor params: row dimension = kBlockN_pack, scales in [0, kBlockN_pack/2), zeros in [kBlockN_pack/2, kBlockN_pack)
+    constexpr int kBlockN_pack     = 128;  // unified for all num_bits
+    constexpr int kVParamBlockSize = kBlockN_pack;
+    constexpr int kVParamHalfSize  = kBlockN_pack / 2;
     const int num_params_2 = num_bits == 2 ? num_params / 2 : num_params;
     CUTE_UNROLL
     for (int i = 0; i < size<1>(scales); ++i) {
         CUTE_UNROLL
         for (int j = 0; j < size<0>(scales); ++j) {
-            params(128 * (i / 8) + 0  + 8 * (i % 8) + 4 * (j / num_params_2) + threadIdx.x % 4, j % num_params_2) = scales(j, i);
-            params(128 * (i / 8) + 64 + 8 * (i % 8) + 4 * (j / num_params_2) + threadIdx.x % 4, j % num_params_2) = zeros(j, i);
+            params(kVParamBlockSize * (i / 8) + 0              + 8 * (i % 8) + 4 * (j / num_params_2) + threadIdx.x % 4, j % num_params_2) = scales(j, i);
+            params(kVParamBlockSize * (i / 8) + kVParamHalfSize + 8 * (i % 8) + 4 * (j / num_params_2) + threadIdx.x % 4, j % num_params_2) = zeros(j, i);
         }
     }
     __syncthreads();

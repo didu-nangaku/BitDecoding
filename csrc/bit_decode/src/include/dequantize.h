@@ -171,7 +171,7 @@ __device__ inline FragB lop3_dequant_2bit(int q) {
 // Loading params
 //////////////////////////////////////////////////////////////////////////////
 
-template <typename Tensor0, typename Tensor1, typename Tensor2>
+template <int num_bits, typename Tensor0, typename Tensor1, typename Tensor2>
 __forceinline__ __device__  
 void 
 load_params_Kchannel(
@@ -182,18 +182,44 @@ load_params_Kchannel(
     int i,
     const int num_params
 ) {
+    // K-channel params layout: (kBlockK_params, kHeadDim) in __half2
+    // scales occupy columns [0, kHeadDim/2), zeros occupy columns [kHeadDim/2, kHeadDim)
+    // kHeadDim is always 128, so kParamHalfSize = 64 regardless of num_bits
+    constexpr int kParamHalfSize = 64;  // = kHeadDim / 2
+
+    #if DEBUG
+    if (tidx == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && i == 0) {
+        printf("\n--- load_params_Kchannel<num_bits=%d> ---\n", num_bits);
+        printf("kParamHalfSize=%d num_params=%d\n", kParamHalfSize, num_params);
+        printf("scales shape: dim0=%d dim1=%d dim2=%d\n", int(size<0>(scales)), int(size<1>(scales)), int(size<2>(scales)));
+        printf("params layout: "); print(params.layout()); printf("\n");
+    }
+    #endif
+
     CUTE_UNROLL
     for (int m = 0; m < size<1>(scales); ++m) {
         CUTE_UNROLL
         for (int j = 0; j < size<0>(scales); ++j) {
             // seems no one can know why is this offset ... 
-            scales(j, m, i) = params(m * num_params + j % num_params, 0  + 8 * i + 4 * (j / num_params) + tidx % 4);
-            zeros(j, m, i)  = params(m * num_params + j % num_params, 64 + 8 * i + 4 * (j / num_params) + tidx % 4);
+            int row_idx = m * num_params + j % num_params;
+            int col_scales = 0              + 8 * i + 4 * (j / num_params) + tidx % 4;
+            int col_zeros  = kParamHalfSize + 8 * i + 4 * (j / num_params) + tidx % 4;
+            scales(j, m, i) = params(row_idx, col_scales);
+            zeros(j, m, i)  = params(row_idx, col_zeros);
+
+            #if DEBUG
+            if (tidx == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && i == 0 && m == 0 && j == 0) {
+                printf("  j=%d m=%d i=%d: row=%d col_s=%d col_z=%d\n", j, m, i, row_idx, col_scales, col_zeros);
+                printf("  scale=(%f,%f) zero=(%f,%f)\n",
+                       __half2float(__low2half(scales(j, m, i))), __half2float(__high2half(scales(j, m, i))),
+                       __half2float(__low2half(zeros(j, m, i))), __half2float(__high2half(zeros(j, m, i))));
+            }
+            #endif
         }
     }
 }
 
-template <typename Tensor0_g, typename Tensor1_g, typename Tensor2_g>
+template <int num_bits, typename Tensor0_g, typename Tensor1_g, typename Tensor2_g>
 __forceinline__ __device__  
 void 
 load_params_Ktensor(
@@ -203,10 +229,12 @@ load_params_Ktensor(
     int tidx,
     const int num_params
 ) {
+    constexpr int kBlockN       = 128;  // unified for all num_bits
+    constexpr int kParamHalfSize = kBlockN / 2;
     CUTE_UNROLL
     for (int j = 0; j < size<0>(scales); ++j) {
-        scales(j) = params(128 * (j / num_params / 2) + 0  + 32 * ((j / num_params) % 2) + tidx / 4, j % num_params);
-        zeros(j)  = params(128 * (j / num_params / 2) + 64 + 32 * ((j / num_params) % 2) + tidx / 4, j % num_params);
+        scales(j) = params(kBlockN * (j / num_params / 2) + 0              + 32 * ((j / num_params) % 2) + tidx / 4, j % num_params);
+        zeros(j)  = params(kBlockN * (j / num_params / 2) + kParamHalfSize + 32 * ((j / num_params) % 2) + tidx / 4, j % num_params);
         // scales(j) = params(0 + 32 * (j / num_params) + tidx / 4, j % num_params);
         // zeros(j)  = params(64 + 32 * (j / num_params) + tidx / 4, j % num_params);
     }
@@ -229,12 +257,13 @@ load_params_Vtensor(
     int i,
     const int num_params
 ) {
+    constexpr int kBlockN       = 128;  // unified for all num_bits
+    constexpr int kParamHalfSize = kBlockN / 2;
     const int num_params_2 = num_bits == 2 ? num_params / 2 : num_params;
     CUTE_UNROLL
     for (int j = 0; j < size<0>(scales); ++j) {
-        // seems no one can know why is this offset ... 
-        scales(j, i) = params(128 * (i / 8) + 0  + 8 * (i % 8) + 4 * (j / num_params_2) + tidx % 4, j % num_params_2);
-        zeros(j, i)  = params(128 * (i / 8) + 64 + 8 * (i % 8) + 4 * (j / num_params_2) + tidx % 4, j % num_params_2);
+        scales(j, i) = params(kBlockN * (i / 8) + 0              + 8 * (i % 8) + 4 * (j / num_params_2) + tidx % 4, j % num_params_2);
+        zeros(j, i)  = params(kBlockN * (i / 8) + kParamHalfSize + 8 * (i % 8) + 4 * (j / num_params_2) + tidx % 4, j % num_params_2);
     }
 }
 
@@ -410,6 +439,22 @@ struct dequant_kc_vt<8, SourceEngine, SourceLayout, TargetEngine, TargetLayout, 
         const int channel_stride = cute::size<0>(source_vec);
         const int scales_stride  = cute::size<0>(scales_vec);
 
+        #if DEBUG
+        if (threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
+            printf("\n--- dequant_kc_vt<8> shapes ---\n");
+            printf("source      : "); print(source.layout()); printf("  size=%d\n", int(cute::size(source)));
+            printf("source_vec  : "); print(source_vec.layout()); printf("  size=%d\n", int(cute::size(source_vec)));
+            printf("target      : "); print(target.layout()); printf("  size=%d\n", int(cute::size(target)));
+            printf("target_vec  : "); print(target_vec.layout()); printf("  size=%d\n", int(cute::size(target_vec)));
+            printf("scales      : "); print(scales.layout()); printf("  size=%d\n", int(cute::size(scales)));
+            printf("scales_vec  : "); print(scales_vec.layout()); printf("  size=%d\n", int(cute::size(scales_vec)));
+            printf("zeros       : "); print(zeros.layout()); printf("  size=%d\n", int(cute::size(zeros)));
+            printf("pack_num=%d channel_stride=%d scales_stride=%d\n", pack_num, channel_stride, scales_stride);
+            printf("source_vec dim0=%d dim1=%d\n", int(cute::size<0>(source_vec)), int(cute::size<1>(source_vec)));
+            printf("target_vec dim0=%d dim1=%d\n", int(cute::size<0>(target_vec)), int(cute::size<1>(target_vec)));
+        }
+        #endif
+
         CUTE_UNROLL
         for (int i = 0; i < cute::size<0>(source_vec); ++i)     // 2
         {
@@ -418,18 +463,38 @@ struct dequant_kc_vt<8, SourceEngine, SourceLayout, TargetEngine, TargetLayout, 
             {
                 uint32_t src_raw = source_vec(i, p);
                 
-                int8_t b0 = (int8_t)(src_raw & 0xFF);
-                int8_t b1 = (int8_t)((src_raw >> 8) & 0xFF);
-                int8_t b2 = (int8_t)((src_raw >> 16) & 0xFF);
-                int8_t b3 = (int8_t)((src_raw >> 24) & 0xFF);
+                // Extract 4 bytes from the uint32 (2 packed uint16s)
+                // uint16_0 = [b0, b1], uint16_1 = [b2, b3]
+                uint8_t b0 = (uint8_t)(src_raw & 0xFF);
+                uint8_t b1 = (uint8_t)((src_raw >> 8) & 0xFF);
+                uint8_t b2 = (uint8_t)((src_raw >> 16) & 0xFF);
+                uint8_t b3 = (uint8_t)((src_raw >> 24) & 0xFF);
                 
-                half2 val01 = __halves2half2(__int2half_rn(b0), __int2half_rn(b1));
-                half2 val23 = __halves2half2(__int2half_rn(b2), __int2half_rn(b3));
+                // Interleave bytes from two uint16s to match Tensor Core fragment layout
+                half2 val_02 = __halves2half2(__int2half_rn(b0), __int2half_rn(b2));
+                half2 val_13 = __halves2half2(__int2half_rn(b1), __int2half_rn(b3));
                 
                 auto col_offset = p * 2;
 
-                target_vec(i, col_offset + 0) = __hfma2(val01, scales_vec(i + p * scales_stride), zeros_vec(i + p * scales_stride));
-                target_vec(i, col_offset + 1) = __hfma2(val23, scales_vec(i + 1 / pack_num * channel_stride + p * scales_stride), zeros_vec(i + 1 / pack_num * channel_stride + p * scales_stride));
+                #if DEBUG
+                if (threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && i == 0 && p == 0) {
+                    printf("  src_raw=0x%08x  b0=%u b1=%u b2=%u b3=%u\n", src_raw, (unsigned)b0, (unsigned)b1, (unsigned)b2, (unsigned)b3);
+                    printf("  val_02=(%f,%f) val_13=(%f,%f)\n",
+                           __half2float(__low2half(val_02)), __half2float(__high2half(val_02)),
+                           __half2float(__low2half(val_13)), __half2float(__high2half(val_13)));
+                    printf("  scales_idx for val_02 = %d, for val_13 = %d\n",
+                           i + p * scales_stride,
+                           i + 1 / pack_num * channel_stride + p * scales_stride);
+                    half2 s0 = scales_vec(i + p * scales_stride);
+                    half2 z0 = zeros_vec(i + p * scales_stride);
+                    printf("  scale0=(%f,%f) zero0=(%f,%f)\n",
+                           __half2float(__low2half(s0)), __half2float(__high2half(s0)),
+                           __half2float(__low2half(z0)), __half2float(__high2half(z0)));
+                }
+                #endif
+
+                target_vec(i, col_offset + 0) = __hfma2(val_02, scales_vec(i + p * scales_stride), zeros_vec(i + p * scales_stride));
+                target_vec(i, col_offset + 1) = __hfma2(val_13, scales_vec(i + 1 / pack_num * channel_stride + p * scales_stride), zeros_vec(i + 1 / pack_num * channel_stride + p * scales_stride));
             }
         }
     }

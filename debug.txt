@@ -1,0 +1,11 @@
+
+
+num_bits: 8 num_heads_kv: 32 seqlen_kv: 1024 head_dim: 128 Quant_mode: k-channel, Group_size: 128                                                                     
+test fail ! 
+mean_absolute_error: 22.390625, mean_squared_error: 2486.000000
+
+First 10 elements of out_cpu:
+0.295410 0.269043 0.524414 0.610840 0.613770 0.409668 0.361572 0.403564 0.560059 0.364258                                                                             
+
+First 10 elements of out_ref:
+-0.044617 -0.012459 0.025299 0.018784 0.013718 -0.012733 -0.052246 -0.011459 0.079773 -0.059906                                                                       
